@@ -6,16 +6,28 @@ post:
   max_generation_rounds: 3
 source: source.md
 visual_bible: visual-bible.yaml
+image_generation:
+  runtime: antigravity
+  provider: image-generator
+  model_preference: nano-banana-latest
 anchors:
   style: style-anchor.png
   character: character-sheet.png
-approvals:
+reviews:
   script:
-    status: approved
-    approved_at: "2026-07-21T09:30:00+08:00"
+    status: passed
+    reviewer: independent-script-reviewer
+    reviewed_at: "2026-07-21T09:30:00+08:00"
   anchor:
-    status: approved
-    approved_at: "2026-07-21T10:10:00+08:00"
+    status: passed
+    reviewer: independent-anchor-reviewer
+    reviewed_at: "2026-07-21T10:10:00+08:00"
+    reused_brand_anchor: false
+delivery:
+  status: pending
+  finalized_at: null
+  final_review: null
+finalization: null
 pages:
   - id: p01
     type: cover

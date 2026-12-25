@@ -34,7 +34,7 @@ LAYOUT_INTEGER_FIELDS = (
 
 
 class LayoutOverflowError(RuntimeError):
-    """Raised when approved copy leaves too little deterministic illustration space."""
+    """Raised when page copy leaves too little deterministic illustration space."""
 
 
 def _assert_font_metadata(font_path: Path, weight: str) -> None:
@@ -394,7 +394,7 @@ def calculate_page_layout(
         raise LayoutOverflowError(
             f"{page.get('id', 'page')}: illustration space is {actual:.1f}% "
             f"of the usable content area, below the required {required:.0f}%; "
-            "return to Gate 1 and shorten or split the copy"
+            "return to script_review and shorten or split the copy"
         )
 
     snapshot = {
