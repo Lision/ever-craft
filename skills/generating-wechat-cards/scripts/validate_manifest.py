@@ -20,10 +20,10 @@ REQUIRED_FONT_FAMILY = "Maple Mono NF CN"
 VALIDATION_PHASES = ("complete", "pre-generation")
 WORKFLOW_STATES = {
     "draft",
-    "script_pending",
-    "script_approved",
-    "anchor_pending",
-    "anchor_approved",
+    "script_review",
+    "script_passed",
+    "anchor_review",
+    "anchor_passed",
     "generating",
     "reviewing",
     "revising",
@@ -53,6 +53,32 @@ REQUIRED_LAYOUT = {
 PRE_GENERATION_STATES = {"generating", "revising"}
 COMPLETE_STATES = {"generating", "reviewing", "revising", "passed", "limit_reached"}
 PAGE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+FINAL_REVIEW_PATTERN = re.compile(r"reviews/final(?:-rev-(?!00)[0-9]{2})?\.yaml\Z")
+SUPPORTED_RUNTIMES = {"antigravity", "codex"}
+RUNTIME_PROVIDERS = {
+    "antigravity": {"image-generator"},
+    "codex": {"gpt-6.3-astra"},
+}
+RUNTIME_MODEL_PREFIXES = {
+    "antigravity": "nano-banana",
+    "codex": "gpt-6.3-astra",
+}
+FORBIDDEN_API_KEY_FIELDS = {"api_key", "api_key_env", "external_api_key"}
+FORBIDDEN_SELF_REVIEWERS = {
+    "self",
+    "generator",
+    "illustration-generator",
+    "image-generator",
+    "gpt-6.3-astra",
+    "author",
+    "drafter",
+}
+DELIVERY_ACTIVE_STATUSES = {"pending", "revising_after_delivery"}
+STOP_REASON_CODES = {
+    "set_generation_limit",
+    "page_generation_limit",
+    "consecutive_unresolved",
+}
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -170,14 +196,199 @@ def _output_uses_symlink(project_dir: Path, relative: Path) -> bool:
     return False
 
 
-def _approval_gate(
-    approvals: dict[str, Any], gate_name: str, errors: list[str]
+def _validate_independent_reviewer(
+    reviewer: object,
+    field: str,
+    generator_provider: str | None,
+    errors: list[str],
 ) -> None:
-    field = f"approvals.{gate_name}"
-    gate = _mapping(approvals.get(gate_name), field, errors)
-    if gate.get("status") != "approved":
-        errors.append(f"{field}.status must be approved")
-    _required_string(gate, "approved_at", f"{field}.approved_at", errors)
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        return
+    normalized = reviewer.strip().lower()
+    blocked = set(FORBIDDEN_SELF_REVIEWERS)
+    if isinstance(generator_provider, str) and generator_provider.strip():
+        blocked.add(generator_provider.strip().lower())
+    if normalized in blocked:
+        errors.append(
+            f"{field} must identify an independent reviewer, not {reviewer}"
+        )
+
+
+def _validate_image_generation(
+    manifest: dict[str, Any], errors: list[str]
+) -> str | None:
+    if "image_generation" not in manifest or manifest["image_generation"] is None:
+        return None
+    config = _mapping(manifest.get("image_generation"), "image_generation", errors)
+    if not isinstance(manifest.get("image_generation"), dict):
+        return None
+    if any(key in config for key in FORBIDDEN_API_KEY_FIELDS):
+        errors.append(
+            "image_generation must use built-in runtime capabilities without external API keys"
+        )
+    runtime = config.get("runtime")
+    if not isinstance(runtime, str) or runtime not in SUPPORTED_RUNTIMES:
+        errors.append(
+            "image_generation.runtime must be one of: "
+            f"{', '.join(sorted(SUPPORTED_RUNTIMES))}"
+        )
+    provider = config.get("provider")
+    _required_string(config, "provider", "image_generation.provider", errors)
+    if (
+        isinstance(runtime, str)
+        and runtime in RUNTIME_PROVIDERS
+        and isinstance(provider, str)
+        and provider.strip()
+        and provider not in RUNTIME_PROVIDERS[runtime]
+    ):
+        errors.append(
+            f"image_generation.provider for {runtime} must be one of: "
+            f"{', '.join(sorted(RUNTIME_PROVIDERS[runtime]))}"
+        )
+    model_preference = config.get("model_preference")
+    _required_string(
+        config, "model_preference", "image_generation.model_preference", errors
+    )
+    if (
+        isinstance(runtime, str)
+        and runtime in RUNTIME_MODEL_PREFIXES
+        and isinstance(model_preference, str)
+        and model_preference.strip()
+        and not model_preference.strip().lower().startswith(
+            RUNTIME_MODEL_PREFIXES[runtime]
+        )
+    ):
+        errors.append(
+            f"image_generation.model_preference for {runtime} must start with "
+            f"{RUNTIME_MODEL_PREFIXES[runtime]}"
+        )
+    return provider if isinstance(provider, str) and provider.strip() else None
+
+
+def _stage_review(
+    reviews: dict[str, Any],
+    stage_name: str,
+    generator_provider: str | None,
+    errors: list[str],
+) -> None:
+    field = f"reviews.{stage_name}"
+    stage = _mapping(reviews.get(stage_name), field, errors)
+    if stage.get("status") != "passed":
+        errors.append(f"{field}.status must be passed")
+    _required_string(stage, "reviewer", f"{field}.reviewer", errors)
+    _validate_independent_reviewer(
+        stage.get("reviewer"), f"{field}.reviewer", generator_provider, errors
+    )
+    _required_string(stage, "reviewed_at", f"{field}.reviewed_at", errors)
+    if stage_name == "anchor" and "reused_brand_anchor" in stage:
+        if not isinstance(stage["reused_brand_anchor"], bool):
+            errors.append("reviews.anchor.reused_brand_anchor must be true or false")
+
+
+def _validate_delivery_and_finalization(
+    project_dir: Path,
+    manifest: dict[str, Any],
+    post_status: object,
+    register_artifact: Any,
+    errors: list[str],
+) -> None:
+    delivery_raw = manifest.get("delivery")
+    finalization_raw = manifest.get("finalization")
+    if post_status in {"passed", "limit_reached"}:
+        expected_delivery_status = (
+            "auto_finalized"
+            if post_status == "passed"
+            else "auto_finalized_with_limitations"
+        )
+        expected_verdict = "pass" if post_status == "passed" else "limit_reached"
+        delivery = _mapping(delivery_raw, "delivery", errors)
+        if delivery.get("status") != expected_delivery_status:
+            errors.append(
+                f"delivery.status must be {expected_delivery_status} "
+                f"when post.status is {post_status}"
+            )
+        _required_string(delivery, "finalized_at", "delivery.finalized_at", errors)
+        final_review_relative = safe_relative_path(
+            delivery.get("final_review"), "delivery.final_review", errors
+        )
+        if final_review_relative is not None:
+            if FINAL_REVIEW_PATTERN.fullmatch(final_review_relative.as_posix()) is None:
+                errors.append(
+                    "delivery.final_review must match reviews/final.yaml or "
+                    "reviews/final-rev-NN.yaml"
+                )
+            if _output_uses_symlink(project_dir, final_review_relative):
+                errors.append("delivery.final_review: output path must not use symlinks")
+        final_review_resolved = _resolved_project_path(
+            project_dir, final_review_relative, "delivery.final_review", errors
+        )
+        register_artifact("delivery.final_review", final_review_resolved)
+        if final_review_resolved is not None:
+            final_doc = _load_project_yaml(
+                final_review_resolved, "delivery.final_review", errors
+            )
+            if final_doc is not None:
+                if final_doc.get("verdict") != expected_verdict:
+                    errors.append(
+                        f"delivery.final_review.verdict must be {expected_verdict}"
+                    )
+                if final_doc.get("delivery_status") != expected_delivery_status:
+                    errors.append(
+                        "delivery.final_review.delivery_status must be "
+                        f"{expected_delivery_status}"
+                    )
+
+        finalization = _mapping(finalization_raw, "finalization", errors)
+        if finalization.get("verdict") != expected_verdict:
+            errors.append(f"finalization.verdict must be {expected_verdict}")
+        _counter(
+            finalization.get("generation_rounds_used"),
+            "finalization.generation_rounds_used",
+            1,
+            MAX_GENERATION_ROUNDS,
+            errors,
+        )
+        review_rounds = finalization.get("review_rounds")
+        if (
+            not isinstance(review_rounds, int)
+            or isinstance(review_rounds, bool)
+            or review_rounds < 1
+        ):
+            errors.append("finalization.review_rounds must be a positive integer")
+        best_versions = finalization.get("best_versions")
+        if (
+            not isinstance(best_versions, list)
+            or not best_versions
+            or not all(isinstance(item, dict) for item in best_versions)
+        ):
+            errors.append(
+                "finalization.best_versions must be a non-empty list of mappings"
+            )
+        if post_status == "passed":
+            if finalization.get("stop_reason") is not None:
+                errors.append(
+                    "finalization.stop_reason must be null when post.status is passed"
+                )
+        else:
+            stop_reason = _mapping(
+                finalization.get("stop_reason"), "finalization.stop_reason", errors
+            )
+            if stop_reason.get("code") not in STOP_REASON_CODES:
+                errors.append(
+                    "finalization.stop_reason.code must be one of: "
+                    f"{', '.join(sorted(STOP_REASON_CODES))}"
+                )
+            _required_string(
+                stop_reason, "detail", "finalization.stop_reason.detail", errors
+            )
+    elif post_status in {"generating", "reviewing", "revising"} and delivery_raw is not None:
+        delivery = _mapping(delivery_raw, "delivery", errors)
+        if delivery.get("status") not in DELIVERY_ACTIVE_STATUSES:
+            errors.append(
+                "delivery.status must be one of: "
+                f"{', '.join(sorted(DELIVERY_ACTIVE_STATUSES))} "
+                f"while post.status is {post_status}"
+            )
 
 
 def _review_issue_ids(review: dict[str, Any]) -> set[str]:
@@ -204,21 +415,33 @@ def _review_issue_ids(review: dict[str, Any]) -> set[str]:
     return unresolved
 
 
-def _consecutive_unresolved(project_dir: Path, errors: list[str]) -> None:
+def _check_round_reviews(
+    project_dir: Path,
+    phase: str,
+    generator_provider: str | None,
+    errors: list[str],
+) -> None:
     review_paths = sorted((project_dir / "reviews").glob("round-*.yaml"))
-    if len(review_paths) < 2:
-        return
-    recent: list[set[str]] = []
-    for path in review_paths[-2:]:
+    loaded_reviews: list[tuple[Path, dict[str, Any]]] = []
+    for path in review_paths:
         try:
-            recent.append(_review_issue_ids(load_yaml(path)))
+            review = load_yaml(path)
         except (OSError, ValueError, yaml.YAMLError) as error:
             errors.append(f"reviews/{path.name}: {error}")
             return
-    for issue_id in sorted(recent[0] & recent[1]):
-        errors.append(
-            f"review issue {issue_id} is unresolved in two consecutive review rounds"
-        )
+        loaded_reviews.append((path, review))
+        reviewer = review.get("reviewer")
+        if reviewer is not None:
+            _validate_independent_reviewer(
+                reviewer, f"reviews/{path.name}.reviewer", generator_provider, errors
+            )
+
+    if phase == "pre-generation" and len(loaded_reviews) >= 2:
+        recent = [_review_issue_ids(review) for _, review in loaded_reviews[-2:]]
+        for issue_id in sorted(recent[0] & recent[1]):
+            errors.append(
+                f"review issue {issue_id} is unresolved in two consecutive review rounds"
+            )
 
 
 def validate_project(
@@ -234,6 +457,11 @@ def validate_project(
     manifest = _load_project_yaml(project_dir / "manifest.yaml", "manifest", errors)
     if manifest is None:
         return errors
+
+    if "approvals" in manifest:
+        errors.append(
+            "approvals is obsolete; use reviews.script, reviews.anchor, and delivery instead"
+        )
 
     post = _mapping(manifest.get("post"), "post", errors)
     for key in ("slug", "thesis"):
@@ -265,9 +493,11 @@ def validate_project(
     ):
         errors.append("post.generation_round has reached the generation limit")
 
-    approvals = _mapping(manifest.get("approvals"), "approvals", errors)
-    for gate_name in ("script", "anchor"):
-        _approval_gate(approvals, gate_name, errors)
+    generator_provider = _validate_image_generation(manifest, errors)
+
+    reviews = _mapping(manifest.get("reviews"), "reviews", errors)
+    for stage_name in ("script", "anchor"):
+        _stage_review(reviews, stage_name, generator_provider, errors)
 
     source_relative = _canonical_relative_path(
         manifest.get("source"), "source.md", "source", errors
@@ -389,6 +619,11 @@ def validate_project(
                 project_dir, character_relative, "anchors.character", errors
             ),
         )
+
+    _validate_delivery_and_finalization(
+        project_dir, manifest, post.get("status"), register_artifact, errors
+    )
+
     required_page_strings = (
         "id",
         "title",
@@ -608,8 +843,7 @@ def validate_project(
                 f"{field}.illustration: {illustration_relative.name} does not exist"
             )
 
-    if phase == "pre-generation":
-        _consecutive_unresolved(project_dir, errors)
+    _check_round_reviews(project_dir, phase, generator_provider, errors)
 
     return errors
 

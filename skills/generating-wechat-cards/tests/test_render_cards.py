@@ -419,16 +419,16 @@ class CardRendererTests(unittest.TestCase):
         output = render_card(self.project, "p01")
         self.assertTrue(output.is_file())
 
-    def test_calculate_layout_preflights_unapproved_script_without_anchors(self):
+    def test_calculate_layout_preflights_unreviewed_script_without_anchors(self):
         manifest_path = self.project / "manifest.yaml"
         manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-        manifest["post"]["status"] = "script_pending"
-        manifest["approvals"] = {
+        manifest["post"]["status"] = "script_review"
+        manifest["reviews"] = {
             "script": {"status": "pending"},
             "anchor": {"status": "pending"},
         }
         for page in manifest["pages"]:
-            page["status"] = "script_pending"
+            page["status"] = "script_review"
             page.pop("layout")
         manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
         (self.project / "style-anchor.png").unlink()
@@ -535,7 +535,7 @@ class CardRendererTests(unittest.TestCase):
 
         self.assertEqual(wrap_text(draw, "甲乙\n丙丁", font, 400), ["甲乙", "丙丁"])
 
-    def test_crowded_body_returns_to_gate_one(self):
+    def test_crowded_body_returns_to_script_review(self):
         project = self.project
         self.mutate(
             "manifest.yaml",
@@ -543,7 +543,7 @@ class CardRendererTests(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(
-            LayoutOverflowError, "return to Gate 1"
+            LayoutOverflowError, "return to script_review"
         ):
             self.recalculate_layouts()
 

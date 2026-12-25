@@ -557,38 +557,38 @@ class ManifestValidationTests(unittest.TestCase):
             [],
         )
 
-    def test_both_phases_require_approved_gates_with_timestamps(self):
+    def test_both_phases_require_passed_stage_reviews_with_independent_reviewer(self):
         for phase in ("pre-generation", "complete"):
-            for gate in ("script", "anchor"):
-                with self.subTest(phase=phase, gate=gate, missing="status"):
+            for stage in ("script", "anchor"):
+                with self.subTest(phase=phase, stage=stage, missing="status"):
                     self.mutate(
                         "manifest.yaml",
-                        lambda data, gate=gate: data["approvals"][gate].update(
+                        lambda data, stage=stage: data["reviews"][stage].update(
                             status="pending"
                         ),
                     )
                     errors = validate_project(self.project, phase=phase)
                     self.assertTrue(
-                        any(f"approvals.{gate}.status must be approved" in e for e in errors),
+                        any(f"reviews.{stage}.status must be passed" in e for e in errors),
                         errors,
                     )
                     self.mutate(
                         "manifest.yaml",
-                        lambda data, gate=gate: data["approvals"][gate].update(
-                            status="approved"
+                        lambda data, stage=stage: data["reviews"][stage].update(
+                            status="passed"
                         ),
                     )
-                with self.subTest(phase=phase, gate=gate, missing="timestamp"):
+                with self.subTest(phase=phase, stage=stage, missing="reviewer"):
                     self.mutate(
                         "manifest.yaml",
-                        lambda data, gate=gate: data["approvals"][gate].update(
-                            approved_at=""
+                        lambda data, stage=stage: data["reviews"][stage].update(
+                            reviewer=""
                         ),
                     )
                     errors = validate_project(self.project, phase=phase)
                     self.assertTrue(
                         any(
-                            f"approvals.{gate}.approved_at: expected a non-empty string"
+                            f"reviews.{stage}.reviewer: expected a non-empty string"
                             in e
                             for e in errors
                         ),
@@ -596,14 +596,120 @@ class ManifestValidationTests(unittest.TestCase):
                     )
                     self.mutate(
                         "manifest.yaml",
-                        lambda data, gate=gate: data["approvals"][gate].update(
-                            approved_at="2026-07-21T10:10:00+08:00"
+                        lambda data, stage=stage: data["reviews"][stage].update(
+                            reviewer=f"independent-{stage}-reviewer"
+                        ),
+                    )
+                with self.subTest(phase=phase, stage=stage, missing="timestamp"):
+                    self.mutate(
+                        "manifest.yaml",
+                        lambda data, stage=stage: data["reviews"][stage].update(
+                            reviewed_at=""
+                        ),
+                    )
+                    errors = validate_project(self.project, phase=phase)
+                    self.assertTrue(
+                        any(
+                            f"reviews.{stage}.reviewed_at: expected a non-empty string"
+                            in e
+                            for e in errors
+                        ),
+                        errors,
+                    )
+                    self.mutate(
+                        "manifest.yaml",
+                        lambda data, stage=stage: data["reviews"][stage].update(
+                            reviewed_at="2026-07-21T10:10:00+08:00"
                         ),
                     )
 
-    def test_both_phases_reject_draft_and_script_pending_states(self):
+    def test_rejects_obsolete_human_approvals_and_legacy_gate_states(self):
+        self.mutate(
+            "manifest.yaml",
+            lambda data: data.update(
+                approvals={
+                    "script": {"status": "approved", "approved_at": "2026-07-21T09:30:00+08:00"}
+                }
+            ),
+        )
+        self.assert_error_contains("approvals is obsolete")
+        self.mutate("manifest.yaml", lambda data: data.pop("approvals"))
+
+        for legacy_state in (
+            "script_pending",
+            "script_approved",
+            "anchor_pending",
+            "anchor_approved",
+        ):
+            with self.subTest(legacy_state=legacy_state):
+                self.mutate(
+                    "manifest.yaml",
+                    lambda data, legacy_state=legacy_state: data["post"].update(
+                        status=legacy_state
+                    ),
+                )
+                self.assert_error_contains("post.status must be one of:")
+                self.mutate(
+                    "manifest.yaml",
+                    lambda data: data["post"].update(status="generating"),
+                )
+
+    def test_stage_and_round_reviewers_cannot_self_review_as_generator(self):
+        for forbidden in ("self", "generator", "image-generator", "gpt-6.3-astra"):
+            with self.subTest(stage="anchor", forbidden=forbidden):
+                self.mutate(
+                    "manifest.yaml",
+                    lambda data, forbidden=forbidden: data["reviews"]["anchor"].update(
+                        reviewer=forbidden
+                    ),
+                )
+                self.assert_error_contains(
+                    "reviews.anchor.reviewer must identify an independent reviewer"
+                )
+                self.mutate(
+                    "manifest.yaml",
+                    lambda data: data["reviews"]["anchor"].update(
+                        reviewer="independent-anchor-reviewer"
+                    ),
+                )
+
+        reviews_dir = self.project / "reviews"
+        reviews_dir.mkdir(exist_ok=True)
+        (reviews_dir / "round-01.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "round": 1,
+                    "reviewer": "image-generator",
+                    "verdict": "pass",
+                    "global_issues": [],
+                    "pages": [],
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        self.assert_error_contains(
+            "reviews/round-01.yaml.reviewer must identify an independent reviewer"
+        )
+
+    def test_anchor_reused_brand_anchor_must_be_boolean(self):
+        self.mutate(
+            "manifest.yaml",
+            lambda data: data["reviews"]["anchor"].update(reused_brand_anchor=True),
+        )
+        self.assertEqual(validate_project(self.project), [])
+
+        self.mutate(
+            "manifest.yaml",
+            lambda data: data["reviews"]["anchor"].update(reused_brand_anchor="yes"),
+        )
+        self.assert_error_contains(
+            "reviews.anchor.reused_brand_anchor must be true or false"
+        )
+
+    def test_both_phases_reject_draft_and_script_review_states(self):
         for phase in ("pre-generation", "complete"):
-            for status in ("draft", "script_pending"):
+            for status in ("draft", "script_review", "script_passed", "anchor_review", "anchor_passed"):
                 with self.subTest(phase=phase, status=status):
                     self.mutate(
                         "manifest.yaml",
@@ -647,7 +753,7 @@ class ManifestValidationTests(unittest.TestCase):
                 )
 
     def test_targeted_pre_generation_rejects_non_target_unready_states(self):
-        for status in ("draft", "script_pending", "script_approved", "anchor_pending", "anchor_approved"):
+        for status in ("draft", "script_review", "script_passed", "anchor_review", "anchor_passed"):
             with self.subTest(status=status):
                 self.mutate(
                     "manifest.yaml",
@@ -1064,6 +1170,335 @@ class ManifestValidationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("ERROR: source: source.md does not exist", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def _write_final_review(self, filename, verdict, delivery_status):
+        reviews = self.project / "reviews"
+        reviews.mkdir(exist_ok=True)
+        path = reviews / filename
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "verdict": verdict,
+                    "delivery_status": delivery_status,
+                    "finalized_at": "2026-07-21T12:20:00+08:00",
+                    "generation_rounds_used": 1,
+                    "review_rounds": 1,
+                },
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_auto_finalized_passed_post_validates_cleanly(self):
+        self._write_final_review("final.yaml", "pass", "auto_finalized")
+        self.mutate(
+            "manifest.yaml",
+            lambda data: (
+                data["post"].update(status="passed"),
+                data.update(
+                    delivery={
+                        "status": "auto_finalized",
+                        "finalized_at": "2026-07-21T12:20:00+08:00",
+                        "final_review": "reviews/final.yaml",
+                    },
+                    finalization={
+                        "verdict": "pass",
+                        "generation_rounds_used": 1,
+                        "review_rounds": 1,
+                        "stop_reason": None,
+                        "best_versions": [
+                            {
+                                "page": "p01",
+                                "illustration": "illustrations/p01-v01.png",
+                                "card": "cards/p01.png",
+                            }
+                        ],
+                        "remaining_issue_ids": [],
+                    },
+                ),
+                [page.update(status="passed") for page in data["pages"]],
+            ),
+        )
+        self.assertEqual(validate_project(self.project, phase="complete"), [])
+
+    def test_auto_finalized_passed_rejects_manual_pending_gate_and_missing_snapshot(self):
+        self.mutate(
+            "manifest.yaml",
+            lambda data: (
+                data["post"].update(status="passed"),
+                data.update(
+                    delivery={
+                        "status": "pending_user_approval",
+                        "finalized_at": None,
+                        "final_review": "reviews/final.yaml",
+                    },
+                    finalization={
+                        "verdict": "pass",
+                        "generation_rounds_used": 1,
+                        "review_rounds": 1,
+                        "stop_reason": None,
+                        "best_versions": [{"page": "p01"}],
+                    },
+                ),
+            ),
+        )
+        errors = validate_project(self.project, phase="complete")
+        self.assertTrue(
+            any("delivery.status must be auto_finalized when post.status is passed" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("delivery.finalized_at: expected a non-empty string" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("delivery.final_review: final.yaml does not exist" in e for e in errors),
+            errors,
+        )
+
+    def test_auto_finalized_limit_reached_validates_and_rejects_pass_verdict(self):
+        self._write_final_review(
+            "final.yaml", "limit_reached", "auto_finalized_with_limitations"
+        )
+        self.mutate(
+            "manifest.yaml",
+            lambda data: (
+                data["post"].update(status="limit_reached", generation_round=3),
+                data.update(
+                    delivery={
+                        "status": "auto_finalized_with_limitations",
+                        "finalized_at": "2026-07-21T12:25:00+08:00",
+                        "final_review": "reviews/final.yaml",
+                    },
+                    finalization={
+                        "verdict": "limit_reached",
+                        "generation_rounds_used": 3,
+                        "review_rounds": 3,
+                        "stop_reason": {
+                            "code": "consecutive_unresolved",
+                            "issue_id": "p01-image-01",
+                            "detail": "p01-image-01 remained unresolved in rounds 2 and 3",
+                        },
+                        "best_versions": [
+                            {
+                                "page": "p01",
+                                "illustration": "illustrations/p01-v01.png",
+                                "card": "cards/p01.png",
+                                "limitation": "构图层次仍有局限",
+                            }
+                        ],
+                        "unresolved_issue_ids": ["p01-image-01"],
+                    },
+                ),
+                [page.update(status="limit_reached") for page in data["pages"]],
+            ),
+        )
+        self.assertEqual(validate_project(self.project, phase="complete"), [])
+
+        # Snapshot claiming pass must fail
+        self._write_final_review("final.yaml", "pass", "auto_finalized_with_limitations")
+        self.assert_error_contains("delivery.final_review.verdict must be limit_reached")
+
+    def test_post_delivery_rework_allows_revising_and_final_rev_snapshot(self):
+        self.mutate(
+            "manifest.yaml",
+            lambda data: (
+                data["post"].update(status="revising"),
+                data.update(
+                    delivery={
+                        "status": "revising_after_delivery",
+                        "finalized_at": None,
+                        "final_review": None,
+                    },
+                    finalization=None,
+                ),
+                data["pages"][0].update(status="revising"),
+            ),
+        )
+        self.assertEqual(
+            validate_project(self.project, phase="pre-generation", page_ids=["p01"]),
+            [],
+        )
+
+        # Re-finalizing after post-delivery rework writes immutable reviews/final-rev-01.yaml
+        self._write_final_review("final.yaml", "pass", "auto_finalized")
+        self._write_final_review("final-rev-01.yaml", "pass", "auto_finalized")
+        self.mutate(
+            "manifest.yaml",
+            lambda data: (
+                data["post"].update(status="passed"),
+                data.update(
+                    delivery={
+                        "status": "auto_finalized",
+                        "finalized_at": "2026-07-21T13:00:00+08:00",
+                        "final_review": "reviews/final-rev-01.yaml",
+                    },
+                    finalization={
+                        "verdict": "pass",
+                        "generation_rounds_used": 2,
+                        "review_rounds": 2,
+                        "stop_reason": None,
+                        "best_versions": [{"page": "p01"}],
+                    },
+                ),
+                [page.update(status="passed") for page in data["pages"]],
+            ),
+        )
+        self.assertEqual(validate_project(self.project, phase="complete"), [])
+
+    def test_rejects_invalid_and_symlinked_final_review_paths_and_manual_delivery_status(self):
+        self.mutate(
+            "manifest.yaml",
+            lambda data: data.update(
+                delivery={"status": "pending_user_approval", "finalized_at": None, "final_review": None}
+            ),
+        )
+        self.assert_error_contains("delivery.status must be one of:")
+
+        reviews = self.project / "reviews"
+        reviews.mkdir(exist_ok=True)
+        real_final = self._write_final_review("target.yaml", "pass", "auto_finalized")
+        (reviews / "final.yaml").symlink_to(real_final)
+        self.mutate(
+            "manifest.yaml",
+            lambda data: (
+                data["post"].update(status="passed"),
+                data.update(
+                    delivery={
+                        "status": "auto_finalized",
+                        "finalized_at": "2026-07-21T12:20:00+08:00",
+                        "final_review": "reviews/final.yaml",
+                    },
+                    finalization={
+                        "verdict": "pass",
+                        "generation_rounds_used": 1,
+                        "review_rounds": 1,
+                        "stop_reason": None,
+                        "best_versions": [{"page": "p01"}],
+                    },
+                ),
+            ),
+        )
+        self.assert_error_contains("delivery.final_review: output path must not use symlinks")
+
+        self.mutate(
+            "manifest.yaml",
+            lambda data: data["delivery"].update(final_review="reviews/final-rev-00.yaml"),
+        )
+        self.assert_error_contains(
+            "delivery.final_review must match reviews/final.yaml or reviews/final-rev-NN.yaml"
+        )
+
+    def test_dual_runtime_image_generation_supports_antigravity_and_codex(self):
+        # Antigravity (default fixture)
+        self.assertEqual(validate_project(self.project), [])
+
+        # CodeX runtime with GPT-6.3 Astra
+        self.mutate(
+            "manifest.yaml",
+            lambda data: data.update(
+                image_generation={
+                    "runtime": "codex",
+                    "provider": "gpt-6.3-astra",
+                    "model_preference": "gpt-6.3-astra",
+                }
+            ),
+        )
+        self.assertEqual(validate_project(self.project), [])
+
+        # Omitted image_generation remains valid
+        self.mutate("manifest.yaml", lambda data: data.pop("image_generation"))
+        self.assertEqual(validate_project(self.project), [])
+
+        # Reject mismatched provider, wrong model preference, unknown runtime, and external API keys
+        invalid_cases = [
+            (
+                {
+                    "runtime": "antigravity",
+                    "provider": "gpt-6.3-astra",
+                    "model_preference": "nano-banana-latest",
+                },
+                "image_generation.provider for antigravity must be one of: image-generator",
+            ),
+            (
+                {
+                    "runtime": "codex",
+                    "provider": "image-generator",
+                    "model_preference": "gpt-6.3-astra",
+                },
+                "image_generation.provider for codex must be one of: gpt-6.3-astra",
+            ),
+            (
+                {
+                    "runtime": "antigravity",
+                    "provider": "image-generator",
+                    "model_preference": "dall-e-3",
+                },
+                "image_generation.model_preference for antigravity must start with nano-banana",
+            ),
+            (
+                {
+                    "runtime": "external",
+                    "provider": "midjourney",
+                    "model_preference": "v7",
+                },
+                "image_generation.runtime must be one of: antigravity, codex",
+            ),
+            (
+                {
+                    "runtime": "antigravity",
+                    "provider": "image-generator",
+                    "model_preference": "nano-banana-latest",
+                    "api_key": "sk-external",
+                },
+                "without external API keys",
+            ),
+        ]
+        for config, expected_error in invalid_cases:
+            with self.subTest(config=config):
+                self.mutate(
+                    "manifest.yaml",
+                    lambda data, config=config: data.update(image_generation=config),
+                )
+                self.assert_error_contains(expected_error)
+
+    def test_skill_docs_remove_manual_gates_and_specify_dual_runtime_strategy(self):
+        docs = {
+            "SKILL.md": (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8"),
+            "content-schema.md": (
+                SKILL_DIR / "references" / "content-schema.md"
+            ).read_text(encoding="utf-8"),
+            "visual-system.md": (
+                SKILL_DIR / "references" / "visual-system.md"
+            ).read_text(encoding="utf-8"),
+        }
+        forbidden_tokens = (
+            "Gate 1",
+            "Gate 2",
+            "Gate 3",
+            "pending_user_approval",
+            "pending_user_decision",
+            "script_approved",
+            "anchor_approved",
+        )
+        for name, content in docs.items():
+            for token in forbidden_tokens:
+                with self.subTest(doc=name, forbidden=token):
+                    self.assertNotIn(token, content)
+
+        for name in ("SKILL.md", "visual-system.md"):
+            content = docs[name]
+            for required in (
+                "Antigravity",
+                "image-generator",
+                "Nano Banana",
+                "CodeX",
+                "GPT-6.3 Astra",
+            ):
+                with self.subTest(doc=name, required=required):
+                    self.assertIn(required, content)
 
 
 if __name__ == "__main__":

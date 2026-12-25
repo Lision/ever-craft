@@ -4,9 +4,9 @@ Read this reference before creating or changing project files, writing a review,
 
 ## Project invariants
 
-Use `manifest.yaml` as the single source of truth for current state, approved copy, calculated page geometry, prompts, artifact paths, dependencies, invalidations, counters, and user delivery decisions. Do not create a second storyboard, task-state file, or delivery manifest.
+Use `manifest.yaml` as the single source of truth for current state, reviewed copy, calculated page geometry, prompts, artifact paths, dependencies, invalidations, independent stage review records, runtime image-generation configuration, counters, and auto-finalization delivery records. Do not create a second storyboard, task-state file, or delivery manifest.
 
-Keep each `reviews/round-NN.yaml` immutable after writing it. Corrections belong in a new round file. Write `reviews/final.yaml` once as an immutable snapshot derived from the manifest after Gate 3; never use it as mutable workflow state. Use the exact role paths shown below: `source.md`, `visual-bible.yaml`, `cards/<page-id>.png`, and versioned `illustrations/<page-id>-vNN.png`. Use lowercase `.png`, unique page/card/illustration paths, and real output directories; never use a symlink as an output or output parent.
+Keep each `reviews/round-NN.yaml` immutable after writing it. Corrections belong in a new round file. Write `reviews/final.yaml` once as an immutable snapshot derived from `manifest.yaml` upon auto-finalization; never use it as mutable workflow state. If the user requests post-delivery rework after inspecting the delivered cards, keep `reviews/final.yaml` untouched and write a new immutable `reviews/final-rev-NN.yaml` (starting at `reviews/final-rev-01.yaml`) when that rework auto-finalizes. Use the exact role paths shown below: `source.md`, `visual-bible.yaml`, `cards/<page-id>.png`, and versioned `illustrations/<page-id>-vNN.png`. Use lowercase `.png`, unique page/card/illustration paths, and real output directories; never use a symlink as an output or output parent.
 
 ```text
 <post-dir>/
@@ -19,7 +19,8 @@ Keep each `reviews/round-NN.yaml` immutable after writing it. Corrections belong
 ├── cards/                     # current valid pNN.png files
 └── reviews/
     ├── round-01.yaml
-    └── final.yaml
+    ├── final.yaml             # initial auto-finalized snapshot (immutable)
+    └── final-rev-01.yaml      # optional post-delivery rework snapshot (immutable)
 ```
 
 ## `manifest.yaml`
@@ -38,20 +39,27 @@ post:
     character_enabled: true
 source: source.md
 visual_bible: visual-bible.yaml
+image_generation:
+  runtime: antigravity
+  provider: image-generator
+  model_preference: nano-banana-latest
 anchors:
   style: style-anchor.png
   character: character-sheet.png
-approvals:
+reviews:
   script:
-    status: approved
-    approved_at: "2026-07-21T09:30:00+08:00"
+    status: passed
+    reviewer: independent-script-reviewer
+    reviewed_at: "2026-07-21T09:30:00+08:00"
   anchor:
-    status: approved
-    approved_at: "2026-07-21T10:10:00+08:00"
-  delivery:
-    status: not_requested
-    decision: null
-    decided_at: null
+    status: passed
+    reviewer: independent-anchor-reviewer
+    reviewed_at: "2026-07-21T10:10:00+08:00"
+    reused_brand_anchor: false
+delivery:
+  status: pending
+  finalized_at: null
+  final_review: null
 finalization: null
 invalidations: []
 pages:
@@ -122,17 +130,25 @@ pages:
     invalidated_by: []
 ```
 
-Required validator-facing values are `post.slug`, `post.thesis`, `post.status`, both post counters, exact `source` and `visual_bible` paths, both Gate 1/Gate 2 approval records with non-empty `approved_at`, the required anchor paths, and a non-empty `pages` list. Every page requires `id`, a type from `cover|standard|comparison|list|summary`, `title`, `kicker`, non-empty `subtitle`, `body`, non-empty-string lists `emphasis`, `must_keep`, and `compressible` (each list may be empty), `visual_metaphor`, `illustration_prompt`, a current calculated `layout`, both page counters, canonical `illustration` and `card`, and `status`.
+Required validator-facing values are `post.slug`, `post.thesis`, `post.status`, both post counters, exact `source` and `visual_bible` paths, both independent stage review records (`reviews.script` and `reviews.anchor`, each with `status: passed`, independent non-empty `reviewer`, and non-empty `reviewed_at`), the required anchor paths, and a non-empty `pages` list. Legacy human-approval `approvals` mappings are obsolete and rejected by the validator. Every page requires `id`, a type from `cover|standard|comparison|list|summary`, `title`, `kicker`, non-empty `subtitle`, `body`, non-empty-string lists `emphasis`, `must_keep`, and `compressible` (each list may be empty), `visual_metaphor`, `illustration_prompt`, a current calculated `layout`, both page counters, canonical `illustration` and `card`, and `status`.
 
-Every `must_keep` item must appear verbatim within one displayed `title`, `kicker`, `subtitle`, `body`, or `emphasis` value. The renderer draws those displayed fields; `compressible` is non-displayed editing metadata, and neither metadata list is drawn or glyph-checked separately. All displayed copy uses the bundled fixed font sizes and measured flow. Create the fixed `visual-bible.yaml` and run `scripts/calculate_layout.py --write <post-dir>` in `script_pending`, before Gate 1, to create the layout object; never invent its fingerprint or geometry. Require `illustration_share >= 0.5`. Resolve glyph or space failures before presenting the script, never by automatic shrinking. If already-approved copy changes, invalidate its approval and recalculate before repeating Gate 1.
+`image_generation` is optional in minimal manifests and strictly validated whenever present:
+- **Antigravity**: `runtime: antigravity`, `provider: image-generator`, `model_preference: nano-banana-latest` (must start with `nano-banana`).
+- **CodeX**: `runtime: codex`, `provider: gpt-6.3-astra`, `model_preference: gpt-6.3-astra` (must start with `gpt-6.3-astra`).
+- Never include external third-party API key fields (`api_key`, `api_key_env`, `external_api_key`).
+- Reviewer identifiers (`reviews.script.reviewer`, `reviews.anchor.reviewer`, and `reviews/round-NN.yaml` `reviewer`) must identify an independent reviewer and must never match a generator/self-review role or the declared `image_generation.provider`.
 
-Use only these post workflow states: `draft`, `script_pending`, `script_approved`, `anchor_pending`, `anchor_approved`, `generating`, `reviewing`, `revising`, `passed`, or `limit_reached`. Record every invalidation with affected page, invalidated artifacts, reason, originating issue, and timestamp.
+`reviews.anchor.reused_brand_anchor` is an optional boolean (`true` when reusing a verified persistent brand anchor copied into `<post-dir>`, `false` otherwise).
+
+Every `must_keep` item must appear verbatim within one displayed `title`, `kicker`, `subtitle`, `body`, or `emphasis` value. The renderer draws those displayed fields; `compressible` is non-displayed editing metadata, and neither metadata list is drawn or glyph-checked separately. All displayed copy uses the bundled fixed font sizes and measured flow. Create the fixed `visual-bible.yaml` and run `scripts/calculate_layout.py --write <post-dir>` in `script_review`, before dispatching independent script review, to create the layout object; never invent its fingerprint or geometry. Require `illustration_share >= 0.5`. Resolve glyph or space failures in `script_review`, never by automatic shrinking. If already-reviewed copy changes, invalidate `reviews.script`, recalculate, and re-run independent script review.
+
+Use only these post workflow states: `draft`, `script_review`, `script_passed`, `anchor_review`, `anchor_passed`, `generating`, `reviewing`, `revising`, `passed`, or `limit_reached`. Record every invalidation with affected page, invalidated artifacts, reason, originating issue, and timestamp.
 
 For targeted pre-generation validation, set the post and target pages to `generating` or `revising`. Non-target pages can retain any complete-phase state: `generating`, `reviewing`, `revising`, `passed`, or `limit_reached`. Their illustrations must exist and their layouts and other deterministic constraints must still be valid. Omitting `--page-id` makes every page a generation target.
 
 ## `visual-bible.yaml`
 
-Record the complete approved visual system. Keep all eight palette tokens exact; per-post replacement themes are forbidden. Gate 2 approves only the style and optional character anchors made with those fixed values. Use null font paths only when local discovery can locate and verify both required Maple weights.
+Record the complete visual system. Keep all eight palette tokens exact; per-post replacement themes are forbidden. Independent anchor review verifies only the style and optional character anchors made with those fixed values. Use null font paths only when local discovery can locate and verify both required Maple weights.
 
 ```yaml
 canvas: {width: 1080, height: 1440}
@@ -190,7 +206,7 @@ Set `illustration.character_enabled: false`, `illustration.character: null`, and
 
 ## `reviews/round-NN.yaml`
 
-Write one immutable file after each independent review. Use `pass` or `revise` for a round verdict. Give each atomic issue exactly one `owner` from `content`, `image`, `layout`, or `system`. Use `depends_on` only for issue IDs that must be resolved first. On re-review, set every previously reported issue's `resolution` to exactly `resolved`, `partially_resolved`, or `unresolved`.
+Write one immutable file after each independent card review. Use `pass` or `revise` for a round verdict. Give each atomic issue exactly one `owner` from `content`, `image`, `layout`, or `system`. Use `depends_on` only for issue IDs that must be resolved first. On re-review, set every previously reported issue's `resolution` to exactly `resolved`, `partially_resolved`, or `unresolved`.
 
 Use the existing issue fields to name the exact wording, rendered defect, or failed cover criterion and give an actionable correction. For user-reported duplicate illustrations, file the issue under the later page, identify the earlier page and repeated mechanism in `issue`, and specify the different expression in `action`. Do not add automated whole-set illustration duplication checks. A pass requires the copy and cover criteria in `SKILL.md` and the normal quality checks, not an automated guarantee of distinct illustrations.
 
@@ -227,8 +243,8 @@ pages:
       - id: p3-layout-01
         severity: major
         owner: layout
-        issue: 当前成图仍显示上一版副标题，与已确认文案和当前有效布局不符
-        action: 使用当前已确认输入重新渲染 p03，保留仍适配插图区域的插画
+        issue: 当前成图仍显示上一版副标题，与已评审文案和当前有效布局不符
+        action: 使用当前有效输入重新渲染 p03，保留仍适配插图区域的插画
         depends_on:
           - p3-content-01
         resolution: unresolved
@@ -236,20 +252,19 @@ pages:
 
 For a first-round issue, omit `resolution` because no previous correction exists. Do not use `area`, joint owners, free-form resolution values, or a compound issue covering unrelated corrections.
 
-For crowding caused by copy, use `owner: content` with an action such as “合并重复说明，重新计算布局并提交 Gate 1”; rerendering identical valid inputs will not change the result. Route an unclear illustration composition to `image`. Fixed type, spacing, palette, and the illustration minimum are not reviewer-adjustable layout options.
+For crowding caused by copy, use `owner: content` with an action such as “合并重复说明，重新计算布局并重跑独立脚本评审”; rerendering identical valid inputs will not change the result. Route an unclear illustration composition to `image`. Fixed type, spacing, palette, and the illustration minimum are not reviewer-adjustable layout options.
 
-## Gate 3 manifest record: pass
+## Auto-finalization manifest record: pass
 
-After independent review has no open `critical` or `major` issue, update `manifest.yaml` first. Keep the delivery status pending while asking for Gate 3:
+As soon as independent card review has no open `critical` or `major` issue, auto-finalize directly in `manifest.yaml` without pausing for manual approval:
 
 ```yaml
 post:
   status: passed
-approvals:
-  delivery:
-    status: pending_user_approval
-    decision: null
-    decided_at: null
+delivery:
+  status: auto_finalized
+  finalized_at: "2026-07-21T12:20:00+08:00"
+  final_review: reviews/final.yaml
 finalization:
   verdict: pass
   generation_rounds_used: 2
@@ -261,17 +276,16 @@ finalization:
   remaining_issue_ids: [p2-layout-02]
 ```
 
-After explicit approval, write `approvals.delivery.status: user_approved`, `decision: approve_delivery`, and `decided_at` to `manifest.yaml` before creating `reviews/final.yaml`. If the user declines, record `status: user_declined`, `decision: decline_delivery`, and the timestamp instead; do not deliver.
+After updating `manifest.yaml`, immediately derive and write immutable `reviews/final.yaml`, run `validate_manifest.py --phase complete <post-dir>`, and present the finished cards plus accompanying post copy directly to the user.
 
-Treat a request to revise, including user-reported illustration duplication, as editing feedback rather than a final delivery decision. While retry limits allow, set `post.status: revising`, keep delivery pending with null `decision` and `decided_at`, and clear provisional `finalization`. Record the feedback and routed issue in manifest invalidations, then run the normal repair and review cycle. Present Gate 3 again afterward. Do not create `reviews/final.yaml` until a final user decision; if already at a stopping limit, use the limit-reached flow below instead.
+## `reviews/final.yaml`: auto-finalized pass snapshot
 
-## `reviews/final.yaml`: pass snapshot
-
-Derive this file from the post-Gate-3 manifest and write it once. Do not update it later.
+Derive this file from the auto-finalized manifest and write it once. Do not mutate it later.
 
 ```yaml
 verdict: pass
-delivery_status: user_approved
+delivery_status: auto_finalized
+finalized_at: "2026-07-21T12:20:00+08:00"
 generation_rounds_used: 2
 review_rounds: 2
 stop_reason: null
@@ -285,26 +299,25 @@ remaining_issues:
     issue: 页脚上方留白略多，但不影响阅读或一致性
     action: 保留固定页脚与留白，仅记录审美建议
     resolution: unresolved
-user_approval:
-  status: approved
-  decision: approve_delivery
-  decided_at: "2026-07-21T12:20:00+08:00"
+review_summary:
+  script_reviewer: independent-script-reviewer
+  anchor_reviewer: independent-anchor-reviewer
+  card_reviewer: independent-review-agent
 ```
 
-The snapshot must match `manifest.yaml`; never change the snapshot to record a later decision.
+The snapshot must match `manifest.yaml`'s `finalization.verdict` and `delivery.status`.
 
-## Gate 3 manifest record: limit reached
+## Auto-finalization manifest record: limit reached
 
-When the set or a page reaches three image generations, or the same non-minor issue is unresolved for two consecutive rounds, update `manifest.yaml` first. Select the best existing version rather than merely preserving failed outputs, and keep the decision pending while asking Gate 3:
+When the set or a page reaches three image generations, or the same non-minor issue is unresolved for two consecutive rounds, stop automatic generation, select the best existing version per page (rerendering any card whose best version differs from the latest output while still in `reviewing`/`revising`), and auto-finalize directly in `manifest.yaml`:
 
 ```yaml
 post:
   status: limit_reached
-approvals:
-  delivery:
-    status: pending_user_decision
-    decision: null
-    decided_at: null
+delivery:
+  status: auto_finalized_with_limitations
+  finalized_at: "2026-07-21T12:25:00+08:00"
+  final_review: reviews/final.yaml
 finalization:
   verdict: limit_reached
   generation_rounds_used: 3
@@ -322,15 +335,16 @@ finalization:
   unresolved_issue_ids: [p3-image-01]
 ```
 
-Record the user's decision in `manifest.yaml` first as one of `accept_best_with_limitation`, `revise_brief`, or `stop_without_delivery`, with a matching status and `decided_at`. If the user chooses `revise_brief`, preserve this stopped-run record before returning to Gate 1.
+After updating `manifest.yaml`, immediately derive and write immutable `reviews/final.yaml`, run `validate_manifest.py --phase complete <post-dir>`, and deliver the best cards, accompanying post copy, and unresolved limitations directly to the user. Never claim `pass`.
 
-## `reviews/final.yaml`: limit-reached snapshot
+## `reviews/final.yaml`: auto-finalized limit-reached snapshot
 
-Derive this file from the post-Gate-3 manifest and write it once. State the concrete limitation and never use a pass verdict.
+Derive this file from the auto-finalized manifest and write it once. State the concrete limitation and never use a `pass` verdict.
 
 ```yaml
 verdict: limit_reached
-delivery_status: accepted_best_with_limitation
+delivery_status: auto_finalized_with_limitations
+finalized_at: "2026-07-21T12:25:00+08:00"
 generation_rounds_used: 3
 review_rounds: 3
 stop_reason:
@@ -352,10 +366,18 @@ unresolved_issues:
     depends_on:
       - p3-content-01
     resolution: unresolved
-user_decision:
-  status: recorded
-  decision: accept_best_with_limitation
-  decided_at: "2026-07-21T12:25:00+08:00"
+review_summary:
+  script_reviewer: independent-script-reviewer
+  anchor_reviewer: independent-anchor-reviewer
+  card_reviewer: independent-review-agent
 ```
 
-Use stop code `set_generation_limit`, `page_generation_limit`, or `consecutive_unresolved`. Keep unresolved issue IDs stable across rounds so the consecutive-round rule is auditable. Never mutate a round review or final snapshot to store a user decision; the manifest is canonical and every review file is derived evidence.
+Use stop code `set_generation_limit`, `page_generation_limit`, or `consecutive_unresolved`. Keep unresolved issue IDs stable across rounds so the consecutive-round rule is auditable.
+
+## Post-delivery user rework record
+
+When the user requests follow-up edits or reports duplicate illustrations after seeing the auto-finalized delivery:
+- Keep existing `reviews/round-NN.yaml` and `reviews/final.yaml` untouched on disk.
+- Record the user request, affected pages, and routed issue ID in `manifest.yaml`'s `invalidations`.
+- Transition `post.status` (and affected pages) to `revising` (or `script_review` / `anchor_review` when copy or visual system changed), set `delivery: {status: revising_after_delivery, finalized_at: null, final_review: null}`, and set `finalization: null`.
+- Once rework finishes (`passed` or `limit_reached`), update `manifest.yaml` with `delivery.final_review: reviews/final-rev-01.yaml` (incrementing `rev-NN` for later rework rounds), write that new immutable snapshot, and run `validate_manifest.py --phase complete <post-dir>`.
